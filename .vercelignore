@@ -1,0 +1,10 @@
+# Keep the old PHP project + heavy artifacts out of the Vercel deployment.
+*.php
+vendor
+composer.json
+composer.lock
+cacert.pem
+log.csv
+*.txt
+debug_log.txt
+debug_api_log.txt
