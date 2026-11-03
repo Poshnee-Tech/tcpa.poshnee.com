@@ -72,7 +72,6 @@ dev. To start clean, copy `.env.example` to `.env` and fill in your own values.
    Serverless Function at `/api/check`.
 3. In **Project → Settings → Environment Variables**, add the four variables
    above. For production, set:
-   `ALLOWED_IPS=221.120.239.121,58.65.163.235`
 4. Deploy. Done.
 
 ## Notes
