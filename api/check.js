@@ -2,56 +2,234 @@
 // -----------------------------------------------------------------------------
 // Vercel Serverless Function — TCPA / Blacklist phone-number verification.
 //
-// This is the secure backend. ALL secrets (API keys / credentials) are read
-// from environment variables via process.env and are NEVER sent to the browser.
-// The IP allowlist is also enforced here, exactly like the original PHP gate.
+// Mirrors the verification logic of index.php:
+//   - Both APIs must positively confirm "clean" for a Clean result.
+//   - Either API reporting bad  -> Blacklisted - Do Not Transfer.
+//   - Anything else (API error, timeout, unrecognised reply, TCPA "unknown")
+//     -> Unable to Verify - Do Not Transfer.  (Never fail open.)
+//
+// ALL secrets are read from process.env and are NEVER sent to the browser.
 // -----------------------------------------------------------------------------
 
-// Codes that the original PHP version treated as a blacklist hit.
+// BlacklistAlliance codes treated as a blacklist hit.
 const BLACKLIST_CODES = ['federal-dnc', 'prelitigation2', 'anti-telemarketing'];
 
-// Pull the real client IP out of the request. On Vercel the client IP is in
-// the `x-forwarded-for` header (possibly a comma-separated proxy chain — the
-// first entry is the original client).
+// TCPA status text that marks a number as bad (matches index.php's regex).
+const TCPA_BAD_STATUS = /dnc|blacklist|litigator|complainer|prelitigation/;
+
+// Values index.php accepts as "true" for is_bad_number / clean.
+const TRUTHY = [true, 1, '1', 'true'];
+
+// index.php used a 45s cURL timeout. Each call gets its own limit here, and the
+// two calls run in parallel, so the function stays inside its maxDuration
+// (set in vercel.json).
+const API_TIMEOUT_MS = 20000;
+
+const PHONE_MIN_DIGITS = 7;
+const PHONE_MAX_DIGITS = 15;
+
+const MESSAGES = {
+  blacklisted: '❌ Blacklisted - Do Not Transfer',
+  clean: '✅ Clean: Safe to Transfer',
+  unverified: '⚠️ Unable to Verify - Do Not Transfer',
+  invalid: '⚠️ Invalid Phone Number',
+};
+
+// -----------------------------------------------------------------------------
+// IP allowlist
+// -----------------------------------------------------------------------------
+
+// On Vercel, x-real-ip / x-vercel-forwarded-for are set by Vercel's edge and
+// cannot be supplied by the client. x-forwarded-for is the local-dev fallback.
 function getClientIp(req) {
-  const xff = req.headers['x-forwarded-for'];
-  if (xff) {
-    return String(xff).split(',')[0].trim();
-  }
-  return (
-    req.headers['x-real-ip'] ||
+  const h = req.headers;
+  const ip =
+    h['x-real-ip'] ||
+    h['x-vercel-forwarded-for'] ||
+    String(h['x-forwarded-for'] || '').split(',')[0] ||
     (req.socket && req.socket.remoteAddress) ||
-    (req.connection && req.connection.remoteAddress) ||
-    ''
-  );
+    '';
+  // Normalize IPv6-mapped IPv4 addresses, e.g. "::ffff:1.2.3.4" -> "1.2.3.4".
+  return String(ip).trim().replace(/^::ffff:/, '');
 }
 
-// Mirrors the original `in_array($visitor_ip, $allowed_ips)` gate.
-// Configure the allowlist via the ALLOWED_IPS env var (comma-separated).
-// If ALLOWED_IPS is empty/unset, all IPs are allowed (convenient for local dev).
+// Configure via ALLOWED_IPS (comma-separated). If it is empty:
+//   - production -> deny everyone (fail closed, so the paid APIs are never open)
+//   - local dev / preview -> allow everyone
 function isIpAllowed(req) {
   const allowed = (process.env.ALLOWED_IPS || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
-  if (allowed.length === 0) return true;
+  if (allowed.length === 0) {
+    if (process.env.VERCEL_ENV === 'production') {
+      console.error('ALLOWED_IPS is not set in production; denying all requests.');
+      return false;
+    }
+    return true;
+  }
 
-  const ip = getClientIp(req);
-  // Normalize IPv6-mapped IPv4 addresses, e.g. "::ffff:1.2.3.4" -> "1.2.3.4".
-  const normalized = ip.replace(/^::ffff:/, '');
-
-  return allowed.includes(ip) || allowed.includes(normalized);
+  return allowed.includes(getClientIp(req));
 }
 
+// -----------------------------------------------------------------------------
+// Common HTTP request (same failure rules as index.php's apiRequest)
+// -----------------------------------------------------------------------------
+
+async function apiRequest(url, { username, password, postData } = {}) {
+  const headers = {};
+  const init = { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) };
+
+  if (username !== undefined) {
+    const auth = Buffer.from(`${username}:${password}`).toString('base64');
+    headers.Authorization = `Basic ${auth}`;
+  }
+
+  if (postData !== undefined) {
+    init.method = 'POST';
+    init.body = JSON.stringify(postData);
+    headers['Content-Type'] = 'application/json';
+    headers.Accept = 'application/json';
+  }
+
+  let resp;
+  try {
+    resp = await fetch(url, init);
+  } catch (err) {
+    const reason = err && err.name === 'TimeoutError' ? 'timed out' : err.message;
+    throw new Error('Connection failed: ' + reason);
+  }
+
+  if (resp.status < 200 || resp.status >= 300) {
+    throw new Error('API HTTP Error: ' + resp.status);
+  }
+
+  const text = await resp.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('Invalid API JSON response.');
+  }
+
+  if (data === null || typeof data !== 'object') {
+    throw new Error('Invalid API JSON response.');
+  }
+
+  return data;
+}
+
+// -----------------------------------------------------------------------------
+// 1) BlacklistAlliance  -> 'bad' | 'clean'  (throws on error)
+// -----------------------------------------------------------------------------
+
+async function checkBlacklist(phone, apiKey) {
+  if (!apiKey) {
+    throw new Error('Blacklist API key missing.');
+  }
+
+  const url =
+    'https://api.blacklistalliance.net/standard/api/v3/Lookup/key/' +
+    encodeURIComponent(apiKey) +
+    '/phone/' +
+    encodeURIComponent(phone) +
+    '/response/json';
+
+  const data = await apiRequest(url);
+
+  const message = String(data.message ?? '').toLowerCase();
+  const codes = String(data.code ?? '')
+    .toLowerCase()
+    .split(',')
+    .map((c) => c.trim());
+
+  const isBad =
+    message.includes('dnc') ||
+    message.includes('blacklist') ||
+    BLACKLIST_CODES.some((code) => codes.includes(code));
+
+  if (isBad) {
+    return { result: 'bad', detail: '' };
+  }
+
+  if (data.message == null && data.code == null) {
+    throw new Error('Unrecognized Blacklist API response.');
+  }
+
+  return { result: 'clean', detail: '' };
+}
+
+// -----------------------------------------------------------------------------
+// 2) TCPA Litigator List  -> 'bad' | 'clean' | 'unknown'  (throws on error)
+// -----------------------------------------------------------------------------
+
+function statusToText(value) {
+  if (value == null) return '';
+  if (Array.isArray(value)) return value.join(' ');
+  if (typeof value === 'object') return Object.values(value).join(' ');
+  return String(value);
+}
+
+async function checkTCPA(phone, username, password) {
+  if (!password) {
+    throw new Error('TCPA password missing.');
+  }
+
+  const data = await apiRequest('https://api.tcpalitigatorlist.com/scrub/phone/', {
+    username: username || '',
+    password,
+    postData: {
+      phone_number: phone,
+      contact_name: 'Unknown',
+      type: 'all',
+    },
+  });
+
+  const results = data.results;
+  if (results === null || typeof results !== 'object') {
+    throw new Error('Unexpected TCPA response.');
+  }
+
+  const isBad = TRUTHY.includes(results.is_bad_number ?? false);
+  const isClean = TRUTHY.includes(results.clean ?? false);
+
+  const statusText = statusToText(results.status_array);
+  const apiStatus = statusToText(results.status);
+  const hasBadStatus = TCPA_BAD_STATUS.test(
+    `${statusText} ${apiStatus}`.toLowerCase()
+  );
+
+  if (isBad || hasBadStatus) {
+    return { result: 'bad', detail: (apiStatus || statusText).trim() };
+  }
+
+  if (isClean) {
+    return { result: 'clean', detail: '' };
+  }
+
+  return { result: 'unknown', detail: '' };
+}
+
+// Run a check, turning any thrown error into an 'error' result (like the
+// try/catch around each API in index.php) — and log it so failures are
+// visible in the Vercel function logs instead of silently disappearing.
+async function runCheck(name, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error(`[${name}] check failed: ${err.message}`);
+    return { result: 'error', detail: '' };
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Handler
+// -----------------------------------------------------------------------------
+
 export default async function handler(req, res) {
-  // ---------------------------------------------------------------------------
-  // IP allowlist (replaces the original 403 "Access denied" gate)
-  // ---------------------------------------------------------------------------
   if (!isIpAllowed(req)) {
-    return res
-      .status(403)
-      .json({ error: 'Access denied. Your IP is blocked.' });
+    return res.status(403).json({ error: 'Access denied. Your IP is blocked.' });
   }
 
   if (req.method !== 'POST') {
@@ -68,102 +246,48 @@ export default async function handler(req, res) {
     }
   }
 
-  // Strip everything except digits, just like preg_replace('/[^0-9]/', '', ...).
   const phone = String((body && body.phone) || '').replace(/[^0-9]/g, '');
 
-  if (!phone) {
-    return res.status(400).json({ error: 'Phone number is required.' });
-  }
-
-  try {
-    // -------------------------------------------------------------------------
-    // 1) BlacklistAlliance API
-    // -------------------------------------------------------------------------
-    const blKey = process.env.BLACKLIST_API_KEY;
-    const blUrl =
-      `https://api.blacklistalliance.net/standard/api/v3/Lookup/key/` +
-      `${blKey}/phone/${phone}/response/json`;
-
-    const blResp = await fetch(blUrl);
-    const blText = await blResp.text();
-
-    let blData;
-    try {
-      blData = JSON.parse(blText);
-    } catch (e) {
-      throw new Error('JSON Decode Error: ' + e.message);
-    }
-
-    const codes = blData.code
-      ? String(blData.code)
-          .toLowerCase()
-          .split(',')
-          .map((c) => c.trim())
-      : [];
-
-    const message = String(blData.message || '');
-    const isBlacklisted =
-      message.toLowerCase().includes('dnc') ||
-      message.toLowerCase().includes('blacklist') ||
-      BLACKLIST_CODES.some((code) => codes.includes(code));
-
-    // -------------------------------------------------------------------------
-    // 2) TCPA Litigator List API (HTTP Basic Auth)
-    // -------------------------------------------------------------------------
-    const tcpaUser = process.env.TCPA_API_USERNAME;
-    const tcpaPass = process.env.TCPA_API_PASSWORD;
-    const auth = Buffer.from(`${tcpaUser}:${tcpaPass}`).toString('base64');
-
-    const form = new URLSearchParams();
-    form.set('type', JSON.stringify(['tcpa', 'dnc']));
-    form.set('phone_number', phone);
-    form.set('contact_name', 'Unknown');
-
-    let tcpaData = {};
-    try {
-      const tcpaResp = await fetch(
-        'https://api.tcpalitigatorlist.com/scrub/phone/',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: form.toString(),
-        }
-      );
-      const tcpaText = await tcpaResp.text();
-      tcpaData = tcpaText ? JSON.parse(tcpaText) : {};
-    } catch {
-      // A TCPA failure should not crash the whole lookup (matches the original
-      // behaviour where a missing TCPA result simply isn't flagged).
-      tcpaData = {};
-    }
-
-    const isTCPABad =
-      !!tcpaData &&
-      !!tcpaData.results &&
-      tcpaData.results.is_bad_number === true;
-
-    // -------------------------------------------------------------------------
-    // Combine both results (same logic & wording as the PHP version)
-    // -------------------------------------------------------------------------
-    const blacklisted = Boolean(isBlacklisted || isTCPABad);
-
-    let detail = '';
-    if (isTCPABad && tcpaData.results && tcpaData.results.status) {
-      detail = String(tcpaData.results.status);
-    }
-
-    return res.status(200).json({
+  if (phone.length < PHONE_MIN_DIGITS || phone.length > PHONE_MAX_DIGITS) {
+    return res.status(400).json({
       phone,
-      blacklisted,
-      detail,
-      message: blacklisted
-        ? '❌ Blacklisted - Do not Transfer'
-        : '✅ Clean: Safe to transfer',
+      status: 'invalid',
+      message: MESSAGES.invalid,
+      detail: '',
     });
-  } catch (err) {
-    return res.status(500).json({ error: 'Error: ' + err.message });
   }
+
+  const [blacklist, tcpa] = await Promise.all([
+    runCheck('blacklist', () => checkBlacklist(phone, process.env.BLACKLIST_API_KEY)),
+    runCheck('tcpa', () =>
+      checkTCPA(phone, process.env.TCPA_API_USERNAME, process.env.TCPA_API_PASSWORD)
+    ),
+  ]);
+
+  let status;
+  let detail = '';
+
+  if (blacklist.result === 'bad' || tcpa.result === 'bad') {
+    // Either API reports blacklist / DNC.
+    status = 'blacklisted';
+    detail = tcpa.detail;
+  } else if (blacklist.result === 'clean' && tcpa.result === 'clean') {
+    // Both APIs confirm clean.
+    status = 'clean';
+  } else {
+    // Any API failed or could not verify.
+    status = 'unverified';
+    const failed = [];
+    if (blacklist.result !== 'clean') failed.push('Blacklist');
+    if (tcpa.result !== 'clean') failed.push('TCPA');
+    detail = `${failed.join(' & ')} check could not be completed`;
+  }
+
+  return res.status(200).json({
+    phone,
+    status,
+    message: MESSAGES[status],
+    detail,
+    checks: { blacklist: blacklist.result, tcpa: tcpa.result },
+  });
 }

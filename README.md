@@ -6,19 +6,35 @@ but the API keys now live only on the server (never in the browser).
 
 ## What it does
 
-For a submitted phone number it checks two services and returns a combined
-verdict:
+For a submitted phone number (7–15 digits, otherwise **⚠️ Invalid Phone Number**)
+it checks two services in parallel. The logic mirrors `index.php`:
 
-1. **BlacklistAlliance** — flags the number if the response message contains
-   `dnc`/`blacklist`, or the response code is one of
-   `federal-dnc`, `prelitigation2`, `anti-telemarketing`.
-2. **TCPA Litigator List** — flags the number if `results.is_bad_number === true`.
+1. **BlacklistAlliance** (v3 Lookup)
+   - **bad** if the message contains `dnc`/`blacklist`, or the code is one of
+     `federal-dnc`, `prelitigation2`, `anti-telemarketing`
+   - **clean** if the reply has a `message`/`code` and none of the above
+   - **error** on HTTP error, invalid JSON, timeout or an unrecognised reply
+2. **TCPA Litigator List** (`/scrub/phone/`, JSON body, `type: "all"`)
+   - **bad** if `results.is_bad_number` is true (`true`/`1`/`"1"`/`"true"`), or
+     `results.status_array` / `results.status` mention
+     dnc, blacklist, litigator, complainer or prelitigation
+   - **clean** only if `results.clean` is true
+   - **unknown** otherwise; **error** on HTTP error, invalid JSON, timeout or a
+     missing `results` object
 
-If either flags the number → **❌ Blacklisted - Do not Transfer** (with the TCPA
-status appended when available). Otherwise → **✅ Clean: Safe to transfer**.
+Final verdict:
+
+| Condition | Result |
+| --- | --- |
+| Either service says **bad** | ❌ Blacklisted - Do Not Transfer |
+| **Both** services say **clean** | ✅ Clean: Safe to Transfer |
+| Anything else (error / unknown / timeout) | ⚠️ Unable to Verify - Do Not Transfer |
+
+A number is never shown as safe unless both services positively confirm it.
+API failures are logged to the Vercel function logs.
 
 An **IP allowlist** is enforced in the serverless function (replaces the
-original PHP 403 gate).
+original PHP 403 gate). In production, an empty `ALLOWED_IPS` blocks everyone.
 
 ## Project structure
 
@@ -59,7 +75,7 @@ dev. To start clean, copy `.env.example` to `.env` and fill in your own values.
 | `BLACKLIST_API_KEY`  | BlacklistAlliance API key (used in the Lookup URL).               |
 | `TCPA_API_USERNAME`  | TCPA Litigator List Basic-Auth username.                          |
 | `TCPA_API_PASSWORD`  | TCPA Litigator List Basic-Auth password.                          |
-| `ALLOWED_IPS`        | Comma-separated allowlist for `/api/check`. Empty = allow all.    |
+| `ALLOWED_IPS`        | Comma-separated allowlist for `/api/check`. Empty = allow all locally, block all in production. |
 
 > These are read **only** in `api/check.js` via `process.env`. They are never
 > sent to the browser. Do not prefix them with `VITE_`.
@@ -79,5 +95,7 @@ dev. To start clean, copy `.env.example` to `.env` and fill in your own values.
 - The original PHP files (`index.php`, `default.php`, `test-*.php`, `vendor/`,
   logs) are no longer used and are excluded from deployment via `.vercelignore`.
   You can delete them whenever you like.
-- Unlike the PHP version, TLS verification is **not** disabled — Vercel's
+- TLS verification is enabled (as in the current `index.php`); Vercel's
   environment has valid CA certificates, so `cacert.pem` is no longer needed.
+- The PHP leftovers are also in `.gitignore` because they contain hard-coded
+  API keys and phone-number logs.

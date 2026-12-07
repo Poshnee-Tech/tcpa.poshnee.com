@@ -12,6 +12,16 @@ dist
 # Vercel
 .vercel
 
+# Old PHP app — contains hard-coded API keys and phone-number logs. Never commit.
+*.php
+vendor
+composer.json
+composer.lock
+cacert.pem
+log.csv
+debug_log.txt
+debug_api_log.txt
+
 # Logs
 *.log
 npm-debug.log*

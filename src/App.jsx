@@ -1,8 +1,19 @@
 import { useState } from 'react';
 
+const PHONE_MIN_DIGITS = 7;
+const PHONE_MAX_DIGITS = 15;
+
+// Result status (from /api/check) -> box style.
+const BOX_CLASS = {
+  blacklisted: 'danger',
+  clean: 'safe',
+  unverified: 'warning',
+  invalid: 'warning',
+};
+
 export default function App() {
   const [phone, setPhone] = useState('');
-  const [result, setResult] = useState(null); // { blacklisted, message, detail }
+  const [result, setResult] = useState(null); // { status, message, detail }
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -11,9 +22,14 @@ export default function App() {
     setError('');
     setResult(null);
 
-    // Strip non-digits, same as the original preg_replace('/[^0-9]/', '', ...).
+    // Strip non-digits, same as index.php's preg_replace('/[^0-9]/', '', ...).
     const cleaned = phone.replace(/[^0-9]/g, '');
-    if (!cleaned) return;
+    setPhone(cleaned);
+
+    if (cleaned.length < PHONE_MIN_DIGITS || cleaned.length > PHONE_MAX_DIGITS) {
+      setResult({ status: 'invalid', message: '⚠️ Invalid Phone Number', detail: '' });
+      return;
+    }
 
     setLoading(true);
     try {
@@ -22,15 +38,24 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: cleaned }),
       });
-      const data = await resp.json();
 
-      if (!resp.ok) {
-        setError(data.error || `Request failed (${resp.status})`);
-      } else {
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch {
+        // Non-JSON reply (e.g. a platform timeout page).
+      }
+
+      if (data && data.status) {
         setResult(data);
+      } else {
+        setError(
+          (data && data.error) ||
+            `⚠️ Unable to Verify - Do Not Transfer (request failed: ${resp.status})`
+        );
       }
     } catch (err) {
-      setError('Error: ' + err.message);
+      setError('⚠️ Unable to Verify - Do Not Transfer (' + err.message + ')');
     } finally {
       setLoading(false);
     }
@@ -38,7 +63,7 @@ export default function App() {
 
   return (
     <div className="container">
-      <h2>Number Check</h2>
+      <h2>📞 Number Check</h2>
 
       <form onSubmit={handleSubmit}>
         <label>Phone Number:</label>
@@ -64,15 +89,11 @@ export default function App() {
 
       {result && !error && (
         <div className="status">
-          <div className={`box ${result.blacklisted ? 'danger' : 'safe'}`}>
-            {result.blacklisted ? (
-              <span className="status-blink">
-                {result.message}
-                {result.detail ? ` (${result.detail})` : ''}
-              </span>
-            ) : (
-              <span className="status-clean">{result.message}</span>
-            )}
+          <div className={`box ${BOX_CLASS[result.status] || 'warning'}`}>
+            <span className={result.status === 'blacklisted' ? 'status-blink' : undefined}>
+              {result.message}
+            </span>
+            {result.detail && <div className="detail">{result.detail}</div>}
           </div>
         </div>
       )}
