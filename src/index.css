@@ -150,6 +150,13 @@ button:disabled {
   color: #856404;
 }
 
+.checked-phone {
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: normal;
+  color: #333;
+}
+
 .detail {
   margin-top: 6px;
   font-size: 13px;

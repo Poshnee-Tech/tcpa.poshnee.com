@@ -12,15 +12,16 @@ it checks two services in parallel. The logic mirrors `index.php`:
 1. **BlacklistAlliance** (v3 Lookup)
    - **bad** if the message contains `dnc`/`blacklist`, or the code is one of
      `federal-dnc`, `prelitigation2`, `anti-telemarketing`
-   - **clean** if the reply has a `message`/`code` and none of the above
-   - **error** on HTTP error, invalid JSON, timeout or an unrecognised reply
+   - **clean** only if the reply has `status: "success"` and none of the above
+   - **error** on HTTP error, redirect, invalid JSON, timeout, an unrecognised
+     reply or a non-success `status`
 2. **TCPA Litigator List** (`/scrub/phone/`, JSON body, `type: "all"`)
    - **bad** if `results.is_bad_number` is true (`true`/`1`/`"1"`/`"true"`), or
      `results.status_array` / `results.status` mention
      dnc, blacklist, litigator, complainer or prelitigation
    - **clean** only if `results.clean` is true
-   - **unknown** otherwise; **error** on HTTP error, invalid JSON, timeout or a
-     missing `results` object
+   - **unknown** otherwise; **error** on HTTP error, redirect, invalid JSON,
+     timeout or a missing `results` object
 
 Final verdict:
 
@@ -34,7 +35,7 @@ A number is never shown as safe unless both services positively confirm it.
 API failures are logged to the Vercel function logs.
 
 An **IP allowlist** is enforced in the serverless function (replaces the
-original PHP 403 gate). In production, an empty `ALLOWED_IPS` blocks everyone.
+original PHP 403 gate). On Vercel production and preview, an empty `ALLOWED_IPS` blocks everyone.
 
 ## Project structure
 
@@ -75,7 +76,7 @@ dev. To start clean, copy `.env.example` to `.env` and fill in your own values.
 | `BLACKLIST_API_KEY`  | BlacklistAlliance API key (used in the Lookup URL).               |
 | `TCPA_API_USERNAME`  | TCPA Litigator List Basic-Auth username.                          |
 | `TCPA_API_PASSWORD`  | TCPA Litigator List Basic-Auth password.                          |
-| `ALLOWED_IPS`        | Comma-separated allowlist for `/api/check`. Empty = allow all locally, block all in production. |
+| `ALLOWED_IPS`        | Comma-separated allowlist for `/api/check`. Empty = allow all locally, block all on Vercel production/preview. |
 
 > These are read **only** in `api/check.js` via `process.env`. They are never
 > sent to the browser. Do not prefix them with `VITE_`.

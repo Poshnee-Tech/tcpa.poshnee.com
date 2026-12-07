@@ -27,7 +27,7 @@ export default function App() {
     setPhone(cleaned);
 
     if (cleaned.length < PHONE_MIN_DIGITS || cleaned.length > PHONE_MAX_DIGITS) {
-      setResult({ status: 'invalid', message: '⚠️ Invalid Phone Number', detail: '' });
+      setResult({ phone: cleaned, status: 'invalid', message: '⚠️ Invalid Phone Number', detail: '' });
       return;
     }
 
@@ -73,7 +73,14 @@ export default function App() {
           required
           placeholder="e.g. 1234567890"
           value={phone}
-          onChange={(e) => setPhone(e.target.value)}
+          disabled={loading}
+          onChange={(e) => {
+            // A result always belongs to the number that was checked —
+            // clear it as soon as the number is edited.
+            setPhone(e.target.value);
+            setResult(null);
+            setError('');
+          }}
         />
 
         <button type="submit" disabled={loading}>
@@ -83,13 +90,14 @@ export default function App() {
 
       {error && (
         <div className="status">
-          <div className="box danger">{error}</div>
+          <div className="box warning">{error}</div>
         </div>
       )}
 
       {result && !error && (
         <div className="status">
           <div className={`box ${BOX_CLASS[result.status] || 'warning'}`}>
+            {result.phone && <div className="checked-phone">{result.phone}</div>}
             <span className={result.status === 'blacklisted' ? 'status-blink' : undefined}>
               {result.message}
             </span>

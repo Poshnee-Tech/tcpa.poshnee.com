@@ -54,8 +54,9 @@ function getClientIp(req) {
 }
 
 // Configure via ALLOWED_IPS (comma-separated). If it is empty:
-//   - production -> deny everyone (fail closed, so the paid APIs are never open)
-//   - local dev / preview -> allow everyone
+//   - Vercel production / preview -> deny everyone (fail closed, so the paid
+//     APIs are never open to the internet)
+//   - local dev -> allow everyone
 function isIpAllowed(req) {
   const allowed = (process.env.ALLOWED_IPS || '')
     .split(',')
@@ -63,8 +64,9 @@ function isIpAllowed(req) {
     .filter(Boolean);
 
   if (allowed.length === 0) {
-    if (process.env.VERCEL_ENV === 'production') {
-      console.error('ALLOWED_IPS is not set in production; denying all requests.');
+    const env = process.env.VERCEL_ENV;
+    if (env === 'production' || env === 'preview') {
+      console.error(`ALLOWED_IPS is not set in ${env}; denying all requests.`);
       return false;
     }
     return true;
@@ -79,7 +81,13 @@ function isIpAllowed(req) {
 
 async function apiRequest(url, { username, password, postData } = {}) {
   const headers = {};
-  const init = { headers, signal: AbortSignal.timeout(API_TIMEOUT_MS) };
+  // redirect: 'error' — index.php's cURL never follows redirects; a moved
+  // endpoint must be an error, not a 200 from some other page.
+  const init = {
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
+  };
 
   if (username !== undefined) {
     const auth = Buffer.from(`${username}:${password}`).toString('base64');
@@ -157,6 +165,15 @@ async function checkBlacklist(phone, apiKey) {
     throw new Error('Unrecognized Blacklist API response.');
   }
 
+  // Every genuine reply (clean or not) carries status "success". Anything else
+  // (invalid key, out of credits, rate limit sent with HTTP 200) must not be
+  // read as clean.
+  if (String(data.status ?? '').toLowerCase() !== 'success') {
+    throw new Error(
+      'Blacklist API did not report success: ' + String(data.message ?? data.status ?? '')
+    );
+  }
+
   return { result: 'clean', detail: '' };
 }
 
@@ -172,12 +189,15 @@ function statusToText(value) {
 }
 
 async function checkTCPA(phone, username, password) {
+  if (!username) {
+    throw new Error('TCPA username missing.');
+  }
   if (!password) {
     throw new Error('TCPA password missing.');
   }
 
   const data = await apiRequest('https://api.tcpalitigatorlist.com/scrub/phone/', {
-    username: username || '',
+    username,
     password,
     postData: {
       phone_number: phone,
